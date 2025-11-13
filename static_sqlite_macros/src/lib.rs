@@ -380,7 +380,7 @@ fn migrate_fn(expr: &SqlExpr) -> TokenStream {
     let SqlExpr { ident, sql, .. } = expr;
 
     quote! {
-        pub async fn #ident(sqlite: &static_sqlite::Sqlite) -> Result<()> {
+        pub async fn #ident(sqlite: &static_sqlite::Sqlite) -> static_sqlite::Result<()> {
             let sql = #sql.to_string();
             let _ = static_sqlite::execute_all(&sqlite, "create table if not exists __migrations__ (sql text primary key not null);".into()).await?;
             for stmt in sql.split(";").filter(|s| !s.trim().is_empty()) {
@@ -393,6 +393,12 @@ fn migrate_fn(expr: &SqlExpr) -> TokenStream {
             return Ok(());
         }
     }
+}
+
+enum FunctionType {
+    QueryVec,
+    QueryOption,
+    Stream,
 }
 
 fn fn_tokens(db: &Sqlite, schema: &Schema, exprs: &[&SqlExpr]) -> Result<Vec<TokenStream>> {
@@ -420,82 +426,193 @@ fn fn_tokens(db: &Sqlite, schema: &Schema, exprs: &[&SqlExpr]) -> Result<Vec<Tok
                 None => {}
             };
         }
-        let input_schema_rows: Vec<&&SchemaRow> = inputs
+
+        let fn_args = inputs
             .iter()
-            .filter_map(|col_name| schema_rows.iter().find(|row| &row.column_name == col_name))
-            .collect();
-        let fn_args = input_schema_rows
-            .iter()
-            .map(|field| {
-                let field_type = match field.column_type.as_str() {
-                    "BLOB" => quote! { Vec<u8> },
-                    "INTEGER" => quote! { i64 },
-                    "REAL" | "DOUBLE" => quote! { f64 },
-                    "TEXT" => quote! { impl ToString },
-                    _ => unimplemented!("Sqlite fn arg not supported"),
-                };
-                let field_name = Ident::new(&field.column_name, expr.ident.span());
-                let not_null = field.not_null;
-                let pk = field.pk;
-                match (pk, not_null) {
-                    (0, 0) => quote! { #field_name: Option<#field_type> },
-                    _ => quote! { #field_name: #field_type },
-                }
-            })
-            .collect::<Vec<TokenStream>>();
-        let params = input_schema_rows
-            .iter()
-            .map(|field| {
-                let not_null = field.not_null;
-                let name = Ident::new(&field.column_name, expr.ident.span());
-                match field.column_type.as_str() {
-                    "BLOB" => {
-                        quote! { #name.into() }
+            .map(|aliases_column_name| {
+                match parse_type_hinted_column_name(aliases_column_name, &schema_rows) {
+                    TypedToken::FromTypeHint(type_hint) => {
+                        let field_name = Ident::new(&type_hint.alias, expr.ident.span());
+                        let field_type =
+                            create_fn_argument_type(&type_hint.alias, &type_hint.column_type);
+                        match type_hint.not_null {
+                            0 => quote! { #field_name: Option<#field_type> },
+                            _ => quote! { #field_name: #field_type },
+                        }
                     }
-                    "INTEGER" => quote! { #name.into() },
-                    "REAL" | "DOUBLE" => quote! { #name.into() },
-                    "TEXT" => match not_null {
-                        1 => quote! {
-                            #name.to_string().into()
-                        },
-                        0 => quote! {
-                            match #name {
-                                Some(val) => val.to_string().into(),
-                                None => static_sqlite::Value::Null
-                            }
-                        },
-                        _ => unreachable!(),
-                    },
-                    _ => unimplemented!("Sqlite param not supported"),
+                    TypedToken::FromSchemaRow(schema_row) => {
+                        let field_name = Ident::new(&schema_row.column_name, expr.ident.span());
+                        let field_type =
+                            create_fn_argument_type(aliases_column_name, &schema_row.column_type);
+                        match (schema_row.pk, schema_row.not_null) {
+                            (0, 0) => quote! { #field_name: Option<#field_type> },
+                            _ => quote! { #field_name: #field_type },
+                        }
+                    }
                 }
             })
             .collect::<Vec<TokenStream>>();
+
+        let params = inputs
+            .iter()
+            .map(|aliases_column_name| {
+                match parse_type_hinted_column_name(aliases_column_name, &schema_rows) {
+                    TypedToken::FromTypeHint(type_hint) => {
+                        let field_name = Ident::new(&type_hint.alias, expr.ident.span());
+                        create_binding_value(&type_hint.column_type, type_hint.not_null, field_name)
+                    }
+                    TypedToken::FromSchemaRow(schema_row) => {
+                        let field_name = Ident::new(&schema_row.column_name, expr.ident.span());
+                        create_binding_value(
+                            &schema_row.column_type,
+                            schema_row.not_null,
+                            field_name,
+                        )
+                    }
+                }
+            })
+            .collect::<Vec<TokenStream>>();
+
+        let fn_type = if expr.ident.to_string().ends_with("_stream") {
+            FunctionType::Stream
+        } else if expr.ident.to_string().ends_with("_first") {
+            FunctionType::QueryOption
+        } else {
+            FunctionType::QueryVec
+        };
+
         let ident = &expr.ident;
         let outputs = output_column_names(db, expr)?;
         let pascal_case = snake_to_pascal_case(&ident);
-        let cols: Vec<SchemaRow> = outputs
+
+        let output_typed = outputs
             .iter()
-            .filter_map(|col_name| {
-                schema_rows
-                    .iter()
-                    .find(|row| &row.column_name == col_name)
-                    .cloned()
-                    .cloned()
-            })
-            .collect();
-        let struct_tokens = struct_tokens(expr.ident.span(), &pascal_case, &cols);
+            .map(|output| parse_type_hinted_column_name(output, &schema_rows))
+            .collect::<Vec<_>>();
+
+        let struct_tokens = struct_tokens(expr.ident.span(), &pascal_case, &output_typed);
+
         let sql = &expr.sql;
+
+        let fn_tokens = match fn_type {
+            FunctionType::QueryVec => quote! {
+                #[allow(non_snake_case)]
+                pub async fn #ident(db: &static_sqlite::Sqlite, #(#fn_args),*) -> static_sqlite::Result<Vec<#pascal_case>> {
+                    let rows: Vec<#pascal_case> = static_sqlite::query(db, #sql, vec![#(#params,)*]).await?;
+                    Ok(rows)
+                }
+            },
+            FunctionType::QueryOption => quote! {
+                #[allow(non_snake_case)]
+                pub async fn #ident(db: &static_sqlite::Sqlite, #(#fn_args),*) ->  static_sqlite::Result<Option<#pascal_case>> {
+                    static_sqlite::query_first(db, #sql, vec![#(#params,)*]).await
+               }
+            },
+            FunctionType::Stream => quote! {
+                #[allow(non_snake_case)]
+                pub async fn #ident(db: &static_sqlite::Sqlite, #(#fn_args),*) ->  static_sqlite::Result<impl futures::Stream<Item = static_sqlite::Result<#pascal_case>>> {
+                    static_sqlite::stream(db, #sql, vec![#(#params,)*]).await
+               }
+            },
+        };
+
         output.push(quote! {
             #struct_tokens
 
-            #[doc = #sql]
-            pub async fn #ident(db: &static_sqlite::Sqlite, #(#fn_args),*) -> Result<Vec<#pascal_case>> {
-                let rows: Vec<#pascal_case> = static_sqlite::query(db, #sql, vec![#(#params,)*]).await?;
-                Ok(rows)
-            }
+            #fn_tokens
+
         })
     }
     Ok(output)
+}
+
+fn create_fn_argument_type(fieldname: &String, column_type: &str) -> TokenStream {
+    match column_type {
+        "BLOB" => quote! { Vec<u8> },
+        "INTEGER" => quote! { i64 },
+        "REAL" | "DOUBLE" => quote! { f64 },
+        "TEXT" => quote! { impl ToString },
+        _ => unimplemented!(
+            "type {:?} not supported for fn arg {:?}",
+            column_type,
+            fieldname
+        ),
+    }
+}
+
+fn create_binding_value(field_type: &str, not_null: i64, name: Ident) -> TokenStream {
+    match field_type {
+        "BLOB" => {
+            quote! { #name.into() }
+        }
+        "INTEGER" => quote! { #name.into() },
+        "REAL" | "DOUBLE" => quote! { #name.into() },
+        "TEXT" => match not_null {
+            1 => quote! {
+
+                #name.to_string().into()
+            },
+            0 => quote! {
+                match #name {
+                    Some(val) => val.to_string().into(),
+                    None => static_sqlite::Value::Null
+                }
+            },
+            _ => unreachable!(),
+        },
+        _ => unimplemented!("Sqlite param not supported"),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TypeHintedToken {
+    name: String,
+    alias: String,
+    column_type: String,
+    not_null: i64,
+}
+
+#[derive(Debug, Clone)]
+enum TypedToken {
+    FromTypeHint(TypeHintedToken),
+    FromSchemaRow(SchemaRow),
+}
+
+/*
+ * Parses a type hint and returns a TypedColumnOrParameter
+ *
+ * If the alias is in the form of <name>__<type> or <name>__<type>__<nullable> then it is a type hint
+ * Otherwise it is a column name
+ *
+ */
+fn parse_type_hinted_column_name(alias: &str, schema_rows: &Vec<&SchemaRow>) -> TypedToken {
+    let parts = alias.split("__").collect::<Vec<_>>();
+    let result = match parts.len() {
+        1 => TypedToken::FromSchemaRow(
+            match schema_rows.iter().find(|row| &row.column_name == alias) {
+                Some(row) => (**row).clone(),
+                None => panic!("Column {:?} referenced in binding or column not found in schema, maybe you forgot to add the type hint?", alias),
+            }
+        ),
+        2 => TypedToken::FromTypeHint(TypeHintedToken {
+            alias: alias.to_string(),
+            name: parts[0].to_string(),
+            column_type: parts[1].to_string(),
+            not_null: 1,
+        }),
+        3 => TypedToken::FromTypeHint(TypeHintedToken {
+            alias: alias.to_string(),
+            name: parts[0].to_string(),
+            column_type: parts[1].to_string(),
+            not_null: match parts[2].to_lowercase().as_str() {
+                "nullable" => 0,
+                "not_null" => 1,
+                _ => panic!("Invalid type hint: {:?}, last part must be nullable or not_null", alias),
+            },
+        }),
+        _ => panic!("Invalid type hint: {:?}", alias),
+    };
+    result
 }
 
 fn join_table_names(expr: &&SqlExpr) -> Vec<String> {
@@ -533,16 +650,37 @@ fn structs_tokens(span: Span, schema: &Schema) -> Vec<TokenStream> {
         .iter()
         .map(|(table, cols)| {
             let ident = proc_macro2::Ident::new(&table, span);
-            struct_tokens(span, &ident, cols)
+            let typed_tokens: Vec<TypedToken> = cols
+                .iter()
+                .map(|col| TypedToken::FromSchemaRow(col.clone()))
+                .collect();
+            struct_tokens(span, &ident, &typed_tokens)
         })
         .collect()
 }
 
-fn struct_tokens(span: Span, ident: &Ident, cols: &Vec<SchemaRow>) -> TokenStream {
-    let struct_fields = cols.iter().map(|row| {
-        let field_type = field_type(row);
-        let name = Ident::new(&row.column_name, span);
-        let optional = match (row.not_null, row.pk) {
+fn struct_tokens(span: Span, ident: &Ident, output_typed: &[TypedToken]) -> TokenStream {
+    let struct_fields = output_typed.iter().map(|row| {
+        let field_type = match row {
+            TypedToken::FromTypeHint(type_hint) => {
+                field_type_from_datatype_name(&type_hint.column_type)
+            }
+            TypedToken::FromSchemaRow(schema_row) => field_type(schema_row),
+        };
+        let name = match row {
+            TypedToken::FromTypeHint(type_hint) => Ident::new(&type_hint.name, span),
+            TypedToken::FromSchemaRow(schema_row) => Ident::new(&schema_row.column_name, span),
+        };
+        let optional = match (
+            match row {
+                TypedToken::FromTypeHint(type_hint) => type_hint.not_null,
+                TypedToken::FromSchemaRow(schema_row) => schema_row.not_null,
+            },
+            match row {
+                TypedToken::FromTypeHint(_) => 0,
+                TypedToken::FromSchemaRow(schema_row) => schema_row.pk,
+            },
+        ) {
             (0, 0) => true,
             (0, 1) | (1, 0) | (1, 1) => false,
             _ => unreachable!(),
@@ -553,9 +691,21 @@ fn struct_tokens(span: Span, ident: &Ident, cols: &Vec<SchemaRow>) -> TokenStrea
             false => quote! { pub #name: #field_type },
         }
     });
-    let match_stmt = cols.iter().map(|field| {
-        let name = Ident::new(&field.column_name, span);
-        let lit_str = LitStr::new(&field.column_name, span);
+    let match_stmt = output_typed.iter().map(|row| {
+        let name = Ident::new(
+            match row {
+                TypedToken::FromTypeHint(type_hint) => &type_hint.name,
+                TypedToken::FromSchemaRow(schema_row) => &schema_row.column_name,
+            },
+            span,
+        );
+        let lit_str = LitStr::new(
+            match row {
+                TypedToken::FromTypeHint(type_hint) => &type_hint.alias,
+                TypedToken::FromSchemaRow(schema_row) => &schema_row.column_name,
+            },
+            span,
+        );
 
         quote! {
             #lit_str => row.#name = value.try_into()?
@@ -584,7 +734,11 @@ fn struct_tokens(span: Span, ident: &Ident, cols: &Vec<SchemaRow>) -> TokenStrea
 }
 
 fn field_type(row: &SchemaRow) -> TokenStream {
-    match row.column_type.as_str() {
+    field_type_from_datatype_name(&row.column_type)
+}
+
+fn field_type_from_datatype_name(datatype_name: &str) -> TokenStream {
+    match datatype_name {
         "BLOB" => quote! { Vec<u8> },
         "INTEGER" => quote! { i64 },
         "REAL" | "DOUBLE" => quote! { f64 },
